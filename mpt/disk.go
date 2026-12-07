@@ -584,7 +584,7 @@ func loadLeaf(t *diskTree, off int64, wantVal bool) (buf []byte, key Key, val Va
 		return nil, nil, nil, t.broken(err)
 	}
 	total := int(binary.BigEndian.Uint16(buf))
-	if total > 2+2*binary.MaxVarintLen64+MaxKeyLen+MaxValLen || int64(total) > limit {
+	if total < 2 || total > 2+2*binary.MaxVarintLen64+MaxKeyLen+MaxValLen || int64(total) > limit {
 		return nil, nil, nil, t.broken(errCorrupt)
 	}
 	if len(buf) < total {

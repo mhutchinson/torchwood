@@ -437,3 +437,23 @@ func TestSetOverwriteDiskSize(t *testing.T) {
 		}
 	})
 }
+
+func TestLoadLeafCorruptTotal(t *testing.T) {
+	for _, badTotal := range []byte{0, 1} {
+		var files [3]memFile
+		tr, err := New(&files[0], &files[1], &files[2])
+		check(t, err)
+		defer tr.Close()
+
+		check(t, tr.Set(Key("k"), Val("v")))
+		check(t, tr.Sync())
+
+		dt := tr.(*diskTree)
+		// Corrupt the 2-byte big-endian total header at offset 0 of the leaf record.
+		check(t, dt.pmem.WriteDisk([]byte{0, badTotal}, 0))
+
+		if _, _, _, err := loadLeaf(dt, 0, true); err != errCorrupt {
+			t.Fatalf("total=%d: loadLeaf err = %v, want errCorrupt", badTotal, err)
+		}
+	}
+}
