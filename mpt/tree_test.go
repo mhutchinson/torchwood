@@ -7,6 +7,7 @@ package mpt
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -1017,6 +1018,37 @@ func TestMalformedPath(t *testing.T) {
 		short := path[:n:n]
 		if _, _, err := ProvePrefix(nil, short); err != ErrInvalidPath {
 			t.Errorf("ProvePrefix(nil, path[:%d]) = %v, want ErrInvalidPath", n, err)
+		}
+	}
+}
+
+func TestHashLeafBoundaries(t *testing.T) {
+	refHash := func(key Key, val Val) Hash {
+		h := sha256.New()
+		h.Write([]byte{0})
+		var buf [binary.MaxVarintLen64]byte
+		n := binary.PutUvarint(buf[:], uint64(len(key)))
+		h.Write(buf[:n])
+		h.Write(key)
+		n = binary.PutUvarint(buf[:], uint64(len(val)))
+		h.Write(buf[:n])
+		h.Write(val)
+		return Hash(h.Sum(nil))
+	}
+	for _, tc := range []struct{ klen, vlen int }{
+		{0, 0},
+		{0, 235},
+		{235, 0},
+		{100, 134},
+		{100, 135}, // exact stack-buffer cutoff (256 - 1 - 2*10)
+		{100, 136}, // first heap-fallback size
+		{128, 128}, // 2-byte varint lengths
+		{MaxKeyLen, MaxValLen},
+	} {
+		k := bytes.Repeat([]byte{'k'}, tc.klen)
+		v := bytes.Repeat([]byte{'v'}, tc.vlen)
+		if got, want := hashLeaf(k, v), refHash(k, v); got != want {
+			t.Fatalf("hashLeaf(klen=%d, vlen=%d) = %v, want %v", tc.klen, tc.vlen, got, want)
 		}
 	}
 }
