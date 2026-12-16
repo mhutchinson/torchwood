@@ -437,3 +437,161 @@ func TestSetOverwriteDiskSize(t *testing.T) {
 		}
 	})
 }
+
+func TestCorruptNodePointersAndOpenAlignment(t *testing.T) {
+	newTwoKeyTree := func(t *testing.T) (*diskTree, *[3]memFile) {
+		t.Helper()
+		var files [3]memFile
+		tr, err := New(&files[0], &files[1], &files[2])
+		check(t, err)
+		check(t, tr.Set(Key("a"), Val("va")))
+		check(t, tr.Set(Key("z"), Val("vz")))
+		_, err = tr.Snap(1)
+		check(t, err)
+		check(t, tr.Sync())
+		return tr.(*diskTree), &files
+	}
+
+	// Corrupt child pointer (zero, misaligned, or self-cycle) must return
+	// errCorrupt across all operations instead of panicking, hanging, or
+	// silently returning wrong results.
+	for _, tc := range []struct {
+		name    string
+		key     Key
+		corrupt func(t *testing.T, dt *diskTree)
+	}{
+		{
+			name: "zero_child",
+			key:  Key("z"),
+			corrupt: func(t *testing.T, dt *diskTree) {
+				root := dt.hdr().root()
+				check(t, dt.setAddrAt(root.addr()+nodeRight, 0))
+			},
+		},
+		{
+			name: "misaligned_header_child",
+			key:  Key("z"),
+			corrupt: func(t *testing.T, dt *diskTree) {
+				root := dt.hdr().root()
+				check(t, dt.setAddrAt(root.addr()+nodeRight, 2))
+			},
+		},
+		{
+			name: "misaligned_node_child",
+			key:  Key("z"),
+			corrupt: func(t *testing.T, dt *diskTree) {
+				// Add a 3rd key so len(t.mem) == hdrSize+2*nodeSize and
+				// hdrSize+2 passes addrToMem while violating node alignment.
+				check(t, dt.Set(Key("m"), Val("vm")))
+				_, err := dt.Snap(1)
+				check(t, err)
+				root := dt.hdr().root()
+				check(t, dt.setAddrAt(root.addr()+nodeRight, hdrSize+2))
+			},
+		},
+		{
+			name: "cyclic_left_child",
+			key:  Key("a"),
+			corrupt: func(t *testing.T, dt *diskTree) {
+				root := dt.hdr().root()
+				check(t, dt.setAddrAt(root.addr()+nodeLeft, addr(root)))
+			},
+		},
+		{
+			name: "cyclic_right_child",
+			key:  Key("z"),
+			corrupt: func(t *testing.T, dt *diskTree) {
+				root := dt.hdr().root()
+				check(t, dt.setAddrAt(root.addr()+nodeRight, addr(root)))
+			},
+		},
+	} {
+		for _, op := range []string{"Snap", "Set", "Predict", "Path", "PathSib", "Scan", "ScanPrefix"} {
+			t.Run(tc.name+"/"+op, func(t *testing.T) {
+				dt, _ := newTwoKeyTree(t)
+				defer dt.Close()
+				tc.corrupt(t, dt)
+
+				var err error
+				switch op {
+				case "Snap":
+					check(t, dt.hdr().setDirty(dt, true))
+					root, rerr := dt.node(dt.hdr().root().addr())
+					check(t, rerr)
+					check(t, root.setDirty(dt, true))
+					_, err = dt.Snap(2)
+				case "Set":
+					err = dt.Set(tc.key, Val("v2"))
+				case "Predict":
+					_, err = dt.Predict([]KeyVal{{Key: tc.key, Val: Val("v2")}})
+				case "Path":
+					_, err = dt.Path(tc.key)
+				case "PathSib":
+					if tc.name == "cyclic_left_child" || tc.name == "cyclic_right_child" {
+						return // sibling hash reads cached ihash without descending
+					}
+					_, err = dt.Path(Key("a"))
+				case "Scan":
+					for _, serr := range dt.Scan(nil) {
+						if serr != nil {
+							err = serr
+							break
+						}
+					}
+				case "ScanPrefix":
+					for _, serr := range dt.Scan(tc.key) {
+						if serr != nil {
+							err = serr
+							break
+						}
+					}
+				}
+				if err != errCorrupt {
+					t.Fatalf("%s/%s: err = %v, want errCorrupt", tc.name, op, err)
+				}
+			})
+		}
+	}
+
+	t.Run("dirty_header_nil_root", func(t *testing.T) {
+		var files [3]memFile
+		tr, err := New(&files[0], &files[1], &files[2])
+		check(t, err)
+		defer tr.Close()
+		dt := tr.(*diskTree)
+		check(t, dt.hdr().setDirty(dt, true))
+		if _, err := dt.Snap(1); err != errCorrupt {
+			t.Fatalf("Snap(dirty=true, root=0) = %v, want errCorrupt", err)
+		}
+	})
+
+	t.Run("open_odd_disk_size", func(t *testing.T) {
+		dt, files := newTwoKeyTree(t)
+		check(t, dt.pmem.WriteDisk([]byte{0}, dt.pmem.DiskSize()))
+		check(t, dt.Close())
+		if _, err := New(&files[0], &files[1], &files[2]); err != errCorrupt {
+			t.Fatalf("Open(odd DiskSize) = %v, want errCorrupt", err)
+		}
+	})
+
+	t.Run("open_truncated_mem", func(t *testing.T) {
+		var files [3]memFile
+		m, err := pmem.Create("mpt tree v3\n", &files[0], &files[1], &files[2])
+		check(t, err)
+		check(t, m.Release())
+		check(t, m.UnsafeUnmap())
+		if _, err := New(&files[0], &files[1], &files[2]); err != errCorrupt {
+			t.Fatalf("Open(truncated mem) = %v, want errCorrupt", err)
+		}
+	})
+
+	t.Run("open_misaligned_mem_size", func(t *testing.T) {
+		dt, files := newTwoKeyTree(t)
+		_, err := dt.pmem.Expand(len(dt.mem) + 2)
+		check(t, err)
+		check(t, dt.Close())
+		if _, err := New(&files[0], &files[1], &files[2]); err != errCorrupt {
+			t.Fatalf("Open(misaligned mem) = %v, want errCorrupt", err)
+		}
+	})
+}

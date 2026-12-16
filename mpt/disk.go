@@ -210,6 +210,11 @@ func memOpen(file1, file2, disk File, op string) (_ Tree, err error) {
 	}
 
 	t.mem = t.pmem.Data()
+	if op != "create" {
+		if len(t.mem) < hdrSize || (len(t.mem)-hdrSize)%nodeSize != 0 || t.pmem.DiskSize()&1 != 0 {
+			return nil, errCorrupt
+		}
+	}
 
 	return t, nil
 }
@@ -416,8 +421,8 @@ type diskNode [nodeSize]byte
 
 // node returns the diskNode at the given address.
 func (t *diskTree) node(a addr) (*diskNode, error) {
-	if a == 0 {
-		return nil, nil
+	if a < hdrSize || (a-hdrSize)%nodeSize != 0 {
+		return nil, t.broken(errCorrupt)
 	}
 	mem, err := t.addrToMem(a, nodeSize)
 	if err != nil {

@@ -394,7 +394,7 @@ when loading a tree from disk.
 
 ## File Format {#format}
 
-A file consists of the magic string `"mpt tree v2\n\x00\x00\x00\x00\x00"`
+A file consists of the magic string `"mpt tree v3\n\x00\x00\x00\x00"`
 followed by a sequence of variable-length frames.
 Each frame has the form:
 
@@ -446,7 +446,9 @@ a frame that is truncated or does not have a valid checksum.
 
 The leaf file data consists of a sequence of leaves, appended one at a
 time as new keys are set. Since each leaf may be variable length, a
-leaf pointer records where the leaf begins on disk.
+leaf pointer records where the leaf begins on disk. Each leaf record is
+padded to an even number of bytes so every leaf offset is even, leaving
+the low bit available to tag leaf pointers.
 
 ## Compaction {#compaction}
 

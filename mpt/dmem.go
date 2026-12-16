@@ -46,6 +46,10 @@ func (n *diskNode) unhash(t *diskTree) error {
 // rehash updates and returns the hash for the tree position p,
 // recomputing (and, for a node, persisting) it if dirty or force is set.
 func (t *diskTree) rehash(p ptr, force bool) (Hash, error) {
+	return t.rehashAt(p, -1, force)
+}
+
+func (t *diskTree) rehashAt(p ptr, pbit int, force bool) (Hash, error) {
 	if p.isLeaf() {
 		return t.hash(p)
 	}
@@ -53,16 +57,20 @@ func (t *diskTree) rehash(p ptr, force bool) (Hash, error) {
 	if err != nil {
 		return Hash{}, err
 	}
+	nbit := n.bit()
+	if nbit <= pbit {
+		return Hash{}, t.broken(errCorrupt)
+	}
 	if n.dirty() || force {
-		lhash, err := t.rehash(n.left(), false)
+		lhash, err := t.rehashAt(n.left(), nbit, false)
 		if err != nil {
 			return Hash{}, err
 		}
-		rhash, err := t.rehash(n.right(), false)
+		rhash, err := t.rehashAt(n.right(), nbit, false)
 		if err != nil {
 			return Hash{}, err
 		}
-		if err := n.setIHash(t, hashInner(n.bit(), lhash, rhash)); err != nil {
+		if err := n.setIHash(t, hashInner(nbit, lhash, rhash)); err != nil {
 			return Hash{}, err
 		}
 		if err := n.setDirty(t, false); err != nil {
@@ -204,6 +212,9 @@ func (t *diskTree) setChild(fieldAddr addr, nbit int, key Key, val Val) (b int, 
 	p := ptr(t.addrAt(fieldAddr))
 
 	if p.isNil() {
+		if fieldAddr != hdrRoot {
+			return 0, t.broken(errCorrupt)
+		}
 		// Empty subtree, only possible for the root of an empty tree:
 		// the new key becomes the entire tree, as a single leaf.
 		lp, err := t.newLeaf(key, val)
@@ -243,6 +254,9 @@ func (t *diskTree) setChild(fieldAddr addr, nbit int, key Key, val Val) (b int, 
 		return 0, err
 	}
 	nbit2 := n.bit()
+	if nbit2 <= nbit {
+		return 0, t.broken(errCorrupt)
+	}
 	childField := t.addr(n) + nodeLeft
 	if key.bit(nbit2) != 0 {
 		childField = t.addr(n) + nodeRight
@@ -297,9 +311,14 @@ func (t *diskTree) Predict(changes []KeyVal) (Hash, error) {
 	if err := checkChanges(changes); err != nil {
 		return Hash{}, err
 	}
-	s, list, err := t.predict([]node{}, t.hdr().root(), changes)
-	if err != nil {
-		return Hash{}, err
+	var s []node
+	list := changes
+	if root := t.hdr().root(); !root.isNil() {
+		var err error
+		s, list, err = t.predict([]node{}, root, -1, changes)
+		if err != nil {
+			return Hash{}, err
+		}
 	}
 	for _, kv := range list {
 		s = reduce(append(s, node{prefix(kv.Key, maxKeyBits), hashLeaf(kv.Key, kv.Val)}))
@@ -311,20 +330,26 @@ func (t *diskTree) Predict(changes []KeyVal) (Hash, error) {
 // which is not nil. It is a representative key for the whole subtree:
 // every key there agrees with it on the bits leading to p.
 func (t *diskTree) leftmostKey(p ptr) (Key, error) {
+	pbit := -1
 	for !p.isLeaf() {
 		n, err := t.node(p.addr())
 		if err != nil {
 			return nil, err
 		}
+		nbit := n.bit()
+		if nbit <= pbit {
+			return nil, t.broken(errCorrupt)
+		}
+		pbit = nbit
 		p = n.left()
 	}
 	return t.leafKey(p.addr())
 }
 
 // predict calculates the edited tree hash for the subtree at p.
-func (t *diskTree) predict(s []node, p ptr, list []KeyVal) ([]node, []KeyVal, error) {
+func (t *diskTree) predict(s []node, p ptr, pbit int, list []KeyVal) ([]node, []KeyVal, error) {
 	if p.isNil() {
-		return s, list, nil
+		return nil, nil, t.broken(errCorrupt)
 	}
 
 	if p.isLeaf() {
@@ -355,6 +380,9 @@ func (t *diskTree) predict(s []node, p ptr, list []KeyVal) ([]node, []KeyVal, er
 		return nil, nil, err
 	}
 	nbit := n.bit()
+	if nbit <= pbit {
+		return nil, nil, t.broken(errCorrupt)
+	}
 	key, err := t.leftmostKey(p)
 	if err != nil {
 		return nil, nil, err
@@ -375,11 +403,11 @@ func (t *diskTree) predict(s []node, p ptr, list []KeyVal) ([]node, []KeyVal, er
 	}
 
 	// Otherwise, apply modifications within subtree.
-	s, list, err = t.predict(s, n.left(), list)
+	s, list, err = t.predict(s, n.left(), nbit, list)
 	if err != nil {
 		return nil, nil, err
 	}
-	s, list, err = t.predict(s, n.right(), list)
+	s, list, err = t.predict(s, n.right(), nbit, list)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -397,13 +425,17 @@ func (t *diskTree) Path(key Key) (Proof, error) {
 	if t.hdr().dirty() {
 		return nil, ErrModifiedTree
 	}
-	return t.path(t.hdr().root(), key)
+	root := t.hdr().root()
+	if root.isNil() {
+		return Proof{}, nil
+	}
+	return t.path(root, -1, key)
 }
 
 // path returns the path proof for key in the subtree at p.
-func (t *diskTree) path(p ptr, key Key) (Proof, error) {
+func (t *diskTree) path(p ptr, pbit int, key Key) (Proof, error) {
 	if p.isNil() {
-		return Proof{}, nil
+		return nil, t.broken(errCorrupt)
 	}
 
 	if p.isLeaf() {
@@ -424,6 +456,9 @@ func (t *diskTree) path(p ptr, key Key) (Proof, error) {
 		return nil, err
 	}
 	nbit := n.bit()
+	if nbit <= pbit {
+		return nil, t.broken(errCorrupt)
+	}
 	child, sib := n.left(), n.right()
 	if key.bit(nbit) == 1 {
 		child, sib = sib, child
@@ -433,7 +468,7 @@ func (t *diskTree) path(p ptr, key Key) (Proof, error) {
 		return nil, err
 	}
 
-	proof, err := t.path(child, key)
+	proof, err := t.path(child, nbit, key)
 	if err != nil {
 		return nil, err
 	}
@@ -460,7 +495,7 @@ func (t *diskTree) Scan(prefix []byte) iter.Seq2[KeyVal, error] {
 		if p.isNil() {
 			return
 		}
-		t.scan(p, yield)
+		t.scan(p, -1, yield)
 	}
 }
 
@@ -477,16 +512,22 @@ func (t *diskTree) subtree(prefix []byte) (ptr, error) {
 	// end of the prefix: every key below that point agrees with the
 	// others there, so either all of them start with prefix or none do.
 	pbits := 8 * len(prefix)
+	pbit := -1
 	for !p.isLeaf() {
 		n, err := t.node(p.addr())
 		if err != nil {
 			return 0, err
 		}
-		if n.bit() >= pbits {
+		nbit := n.bit()
+		if nbit <= pbit {
+			return 0, t.broken(errCorrupt)
+		}
+		if nbit >= pbits {
 			break
 		}
+		pbit = nbit
 		p = n.left()
-		if bit(prefix, n.bit()) != 0 {
+		if bit(prefix, nbit) != 0 {
 			p = n.right()
 		}
 	}
@@ -504,7 +545,7 @@ func (t *diskTree) subtree(prefix []byte) (ptr, error) {
 
 // scan yields the key-val pairs in the subtree at p, in key order,
 // reporting whether iteration should continue.
-func (t *diskTree) scan(p ptr, yield func(KeyVal, error) bool) bool {
+func (t *diskTree) scan(p ptr, pbit int, yield func(KeyVal, error) bool) bool {
 	if p.isLeaf() {
 		key, val, err := t.leafKeyVal(p.addr())
 		if err != nil {
@@ -519,7 +560,12 @@ func (t *diskTree) scan(p ptr, yield func(KeyVal, error) bool) bool {
 		yield(KeyVal{}, err)
 		return false
 	}
-	return t.scan(n.left(), yield) && t.scan(n.right(), yield)
+	nbit := n.bit()
+	if nbit <= pbit {
+		yield(KeyVal{}, t.broken(errCorrupt))
+		return false
+	}
+	return t.scan(n.left(), nbit, yield) && t.scan(n.right(), nbit, yield)
 }
 
 func (t *diskTree) check() {
